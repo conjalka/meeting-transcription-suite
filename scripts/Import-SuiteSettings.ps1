@@ -18,7 +18,7 @@ function Get-SuiteSettings {
     $parent = Split-Path $PSScriptRoot -Parent
 
     $s = @{
-        TsServer       = 'http://localhost:9786'
+        TsServer       = 'http://127.0.0.1:9786'
         TsToken        = ''
         RecordingsDir  = (Join-Path $root 'recordings')
         TranscriptsDir = (Join-Path $root 'transcripts')

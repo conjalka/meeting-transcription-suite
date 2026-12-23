@@ -2,7 +2,7 @@
     # TranscriptionSuite server and admin token.
     # Find the token in the TranscriptionSuite server logs / dashboard. Keep it private.
     # Alternative: leave this as CHANGE_ME and set the TS_TOKEN environment variable.
-    TsServer       = 'http://localhost:9786'
+    TsServer       = 'http://127.0.0.1:9786'
     TsToken        = 'CHANGE_ME'
 
     # Where finished Markdown transcripts are written. Any folder you like.

@@ -13,7 +13,7 @@ Start with the logs in `%USERPROFILE%\Documents\TranscriptionSuite\logs\` (`watc
 | No call detected | App does not register as a mic user, or an old Teams client | The watcher watches `MSTeams_8wekyb3d8bbwe`, Zoom, Chrome and Edge. Check with the registry commands in the engineering notes, and adjust `$MIC_APP_PATTERN` in `Watch-TeamsMeeting.ps1`. |
 | Short mic use in a browser is ignored | Calls under 90 seconds are not uploaded | Intended. Change `$MIN_CALL_SECS` if you want. |
 | Two watchers running | Started twice | A single-instance guard exits the second. If in doubt, stop all watcher processes and start one (see SETUP). |
-| Pop-up: "Meeting transcription is DOWN" | TranscriptionSuite failed two health checks in a row | Open Docker Desktop, check the container, and see "TranscriptionSuite is unresponsive" below. Recordings still queue; they are just not transcribed yet. |
+| Pop-up: "Meeting transcription is DOWN" | TranscriptionSuite failed two health checks in a row, and the watcher's one automatic recovery (see below) did not fix it | Open Docker Desktop, check the container, and see "TranscriptionSuite is unresponsive" below. Recordings still queue; they are just not transcribed yet. |
 | `TsToken is not set` | Settings file has `CHANGE_ME` or no token | Set `TsToken` in `suite.settings.psd1` or the `TS_TOKEN` environment variable. |
 | HTTP 401 from TranscriptionSuite | Wrong or rotated admin token | Update `TsToken`, then restart the watcher. |
 | HTTP 409 when uploading | TranscriptionSuite is busy with another job | `Process-Queue.ps1` retries automatically. For the watcher, jobs wait on a mutex and a 12-hour idle timeout. |
@@ -39,7 +39,7 @@ Start with the logs in `%USERPROFILE%\Documents\TranscriptionSuite\logs\` (`watc
 
 ## TranscriptionSuite is unresponsive
 
-Symptoms: `http://localhost:9786/health` times out, or a job sits at a fixed progress (for example 649 of 812) and ignores `POST /api/transcribe/cancel`.
+Symptoms: `http://127.0.0.1:9786/health` times out, or a job sits at a fixed progress (for example 649 of 812) and ignores `POST /api/transcribe/cancel`.
 
 1. Check Docker Desktop is running and the `transcriptionsuite-container` container is up.
 2. If a job is stuck, restart the container. This takes about 5 to 10 minutes. Run the Docker call inside `Start-Job` so your session is not blocked:
@@ -66,3 +66,9 @@ Only restart the watcher when no call is in progress and TranscriptionSuite has 
 ## Still stuck
 
 Collect `watcher.log`, `queue.log`, and the output of `Invoke-RestMethod http://localhost:9786/health`. Remove any tokens, names and meeting titles before sharing them. The full development history, including every root cause found so far, is in [handoff.md](handoff.md).
+
+### Automatic recovery and the `localhost` trap
+
+After two failed health checks (about 10 minutes) the watcher starts one background recovery job per outage and logs it as `[REC]` in `watcher.log`. It restarts Docker Desktop if the engine does not answer, then runs `compose up -d`, then `compose restart`. The pop-up appears only if that fails. Recovery is skipped while a transcription job is running, so it never kills one in flight.
+
+`TsServer` defaults to `http://127.0.0.1:9786`, not `localhost`. On Windows, `localhost` resolves to `::1` first, and a stuck `wslrelay` listener there accepts the connection and never answers, while `127.0.0.1` still works. If you see a "DOWN" pop-up but `docker ps` shows the container healthy, test `Invoke-RestMethod http://127.0.0.1:9786/health` and check that `TsServer` in `suite.settings.psd1` uses `127.0.0.1`.

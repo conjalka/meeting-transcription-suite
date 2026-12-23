@@ -44,6 +44,9 @@ $MIC_KEY  = "$MIC_ROOT\MSTeams_8wekyb3d8bbwe"
 $MIC_APP_PATTERN = '(?i)#(Zoom|chrome|msedge)\.exe$'
 $MIN_CALL_SECS   = 90      # calls shorter than this are not uploaded (filters brief browser mic use)
 $HEALTH_EVERY    = 300     # seconds between TranscriptionSuite health checks
+$DOCKER_EXE      = $SETTINGS.DockerExe
+$TS_COMPOSE_DIR  = $SETTINGS.TsComposeDir
+$TS_ENV_FILE     = $SETTINGS.TsEnvFile
 
 # --- Single-instance guard ---------------------------------------------------
 $myPid = $PID
@@ -171,6 +174,54 @@ function Stop-OBSRecording {
         Start-Sleep -Seconds 2; $waited += 2
     }
     Write-Log "Recording file not found after ${FILE_WAIT}s wait" -Level "WARN"
+}
+
+# Background self-heal for a down TranscriptionSuite. Runs as a job so the call-detection loop is
+# never blocked. Escalates: restart Docker Desktop if the engine is dead, `compose up -d` to bring the
+# container up, then restart the container. Logs each step to watcher.log with a [REC] tag.
+function Start-TsRecoveryJob {
+    param([string]$TsServer, [string]$DockerExe, [string]$ComposeDir, [string]$EnvFile, [string]$LogPath)
+
+    Start-Job -Name "TsRecover_$(Get-Date -f HHmmss)" -ScriptBlock {
+        param([string]$TsServer, [string]$DockerExe, [string]$ComposeDir, [string]$EnvFile, [string]$LogPath)
+        $ErrorActionPreference = "Continue"
+        function L { param([string]$Msg, [string]$Level = "INFO")
+            Add-Content -Path $LogPath -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [$Level] [REC] $Msg" -Encoding UTF8 }
+        function Test-Healthy { try { Invoke-RestMethod "$TsServer/health" -TimeoutSec 5 | Out-Null; $true } catch { $false } }
+        function Wait-Healthy { param([int]$Secs)
+            for ($i = 0; $i -lt $Secs; $i += 5) { if (Test-Healthy) { return $true }; Start-Sleep -Seconds 5 }
+            return $false }
+        $compose = @('compose', '--env-file', $EnvFile,
+                     '-f', (Join-Path $ComposeDir 'docker-compose.yml'),
+                     '-f', (Join-Path $ComposeDir 'docker-compose.desktop-vm.yml'), '-p', 'transcriptionsuite')
+
+        L "Recovery started"
+        docker info *> $null
+        if ($LASTEXITCODE -ne 0) {
+            L "Docker engine not responding - restarting Docker Desktop" "WARN"
+            Get-Process 'Docker Desktop', 'com.docker.backend' -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Seconds 5
+            Start-Process $DockerExe
+            $up = $false
+            for ($i = 0; $i -lt 120; $i += 5) {
+                Start-Sleep -Seconds 5
+                docker info *> $null
+                if ($LASTEXITCODE -eq 0) { $up = $true; break }
+            }
+            if (-not $up) { L "Docker engine did not come back within 120s" "ERROR"; return $false }
+        }
+
+        L "Ensuring container is up (compose up -d)"
+        docker @compose up -d 2>&1 | ForEach-Object { L "docker: $_" }
+        if (Wait-Healthy 120) { L "TranscriptionSuite healthy after compose up"; return $true }
+
+        L "Still unhealthy - restarting container" "WARN"
+        docker @compose restart 2>&1 | ForEach-Object { L "docker: $_" }
+        if (Wait-Healthy 180) { L "TranscriptionSuite healthy after container restart"; return $true }
+
+        L "Recovery did not restore TranscriptionSuite" "ERROR"
+        return $false
+    } -ArgumentList $TsServer, $DockerExe, $ComposeDir, $EnvFile, $LogPath | Out-Null
 }
 
 function Start-PostCallJob {
@@ -368,6 +419,7 @@ $callStart    = $null
 $lastHealth   = Get-Date
 $tsDown       = $false
 $tsFails      = 0
+$recTried     = $false   # one automatic recovery attempt per outage
 Write-Log "Initial state: $(if ($inCall) { 'IN CALL' } else { 'not in call' })"
 
 if ($inCall) {
@@ -379,18 +431,34 @@ while ($true) {
     try {
         $inCall = Test-InCall
 
-        # Periodic TranscriptionSuite health check; alert once per outage.
+        # A finished recovery job: log its result and re-check health right away.
+        $recJob = Get-Job -Name 'TsRecover_*' -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Running' } | Select-Object -First 1
+        if ($recJob) {
+            Remove-Job $recJob -Force
+            $lastHealth = [datetime]::MinValue
+        }
+
+        # Periodic TranscriptionSuite health check. On an outage, try one automatic recovery
+        # first; alert once per outage only if that fails.
         if (((Get-Date) - $lastHealth).TotalSeconds -ge $HEALTH_EVERY) {
             $lastHealth = Get-Date
             if (Test-TsHealthy) {
-                if ($tsDown) { Write-Log "TranscriptionSuite is responding again" }
-                $tsDown = $false; $tsFails = 0
+                if ($tsDown -or $recTried) { Write-Log "TranscriptionSuite is responding again" }
+                $tsDown = $false; $tsFails = 0; $recTried = $false
             } else {
                 $tsFails++
-                if ($tsFails -ge 2 -and -not $tsDown) {
-                    $tsDown = $true
-                    Write-Log "TranscriptionSuite is NOT responding ($TS_SERVER). Recordings will queue but not transcribe. Check Docker Desktop / WSL." -Level "ERROR"
-                    try { & msg.exe $env:USERNAME /TIME:0 "Meeting transcription is DOWN: TranscriptionSuite is not responding. Recordings will not be transcribed until Docker Desktop/WSL is fixed." } catch { }
+                $recRunning = [bool](Get-Job -Name 'TsRecover_*' -State Running -ErrorAction SilentlyContinue)
+                $busy       = [bool](Get-Job -Name 'Transcribe_*' -State Running -ErrorAction SilentlyContinue)
+                if ($tsFails -ge 2 -and -not $tsDown -and -not $recRunning) {
+                    if (-not $recTried -and -not $busy) {
+                        $recTried = $true
+                        Write-Log "TranscriptionSuite is NOT responding ($TS_SERVER) - starting automatic recovery" -Level "WARN"
+                        Start-TsRecoveryJob -TsServer $TS_SERVER -DockerExe $DOCKER_EXE -ComposeDir $TS_COMPOSE_DIR -EnvFile $TS_ENV_FILE -LogPath $LOG_FILE
+                    } else {
+                        $tsDown = $true
+                        Write-Log "TranscriptionSuite is NOT responding ($TS_SERVER). Recordings will queue but not transcribe. Check Docker Desktop / WSL." -Level "ERROR"
+                        try { & msg.exe $env:USERNAME /TIME:0 "Meeting transcription is DOWN: TranscriptionSuite is not responding. Recordings will not be transcribed until Docker Desktop/WSL is fixed." } catch { }
+                    }
                 }
             }
         }
