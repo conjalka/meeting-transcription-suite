@@ -78,6 +78,8 @@ foreach ($name in $Files) {
                     $content.Add((New-Object System.Net.Http.StringContent "en"), "language")
                     $content.Add((New-Object System.Net.Http.StringContent "1"), "enable_word_timestamps")
                     $content.Add((New-Object System.Net.Http.StringContent "1"), "enable_diarization")
+                    # Send the real recording start so TS's time-slot overlap check does not use "now".
+                    $content.Add((New-Object System.Net.Http.StringContent $recStart.ToString("s")), "file_created_at")
                     Log "Uploading $name ($([math]::Round($file.Length/1MB,1)) MB), attempt $attempt"
                     $resp = $client.PostAsync("$Server/api/notebook/transcribe/upload", $content).Result
                     $fs.Dispose(); $client.Dispose()
