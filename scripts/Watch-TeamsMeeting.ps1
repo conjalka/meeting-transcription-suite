@@ -270,6 +270,8 @@ function Start-PostCallJob {
             $content.Add((New-Object System.Net.Http.StringContent "en"), "language")
             $content.Add((New-Object System.Net.Http.StringContent "1"),  "enable_word_timestamps")
             $content.Add((New-Object System.Net.Http.StringContent "1"),  "enable_diarization")
+            # Send the real recording start so TS's time-slot overlap check does not use "now".
+            $content.Add((New-Object System.Net.Http.StringContent $RecStart.ToString("s")), "file_created_at")
 
             # One upload at a time across all background jobs (TS is single-job). Without
             # this, two queued jobs both see TS go idle and one gets HTTP 409 and is lost.
@@ -303,9 +305,14 @@ function Start-PostCallJob {
             # Wait for OUR recording to appear in TS (matched by file name). Do not poll the
             # global is_busy flag: when another queued job grabs the slot the instant ours
             # finishes, is_busy never reads false and the export is skipped.
-            $maxWait = 240 * 60; $elapsed = 0; $pollSec = 15; $newest = $null
-            while ($elapsed -lt $maxWait -and -not $newest) {
-                Start-Sleep -Seconds $pollSec; $elapsed += $pollSec
+            # The deadline is wall-clock time. Counting only the sleeps undercounts when the
+            # recording list is slow under load, and a fixed 4 hours was too short: on
+            # 2026-12-29 TS needed 6.25 hours for an 88 minute meeting, the job gave up at
+            # 20:04, TS finished at 20:43, and the transcript was never exported.
+            $maxWait = 12 * 60 * 60; $pollSec = 15; $newest = $null
+            $waitClock = [System.Diagnostics.Stopwatch]::StartNew(); $lastLogMin = 0
+            while ($waitClock.Elapsed.TotalSeconds -lt $maxWait -and -not $newest) {
+                Start-Sleep -Seconds $pollSec; $elapsed = $waitClock.Elapsed.TotalSeconds
                 try {
                     $rawRecs = Invoke-RestMethod "$TS_SERVER/api/notebook/recordings" `
                         -Headers @{Authorization="Bearer $TS_TOKEN"} -TimeoutSec 20
@@ -317,12 +324,13 @@ function Start-PostCallJob {
                               Sort-Object id -Descending | Select-Object -First 1
                     if ($newest) {
                         Write-Log "Transcription complete ($([math]::Round($elapsed/60,1)) min)"
-                    } elseif ($elapsed % 120 -eq 0) {
+                    } elseif ([math]::Floor($elapsed/120) -gt $lastLogMin) {
+                        $lastLogMin = [math]::Floor($elapsed/120)
                         Write-Log "Still transcribing... ($([math]::Round($elapsed/60,1)) min)"
                     }
                 } catch { Write-Log "Recording poll error: $_" -Level "WARN" }
             }
-            if (-not $newest) { Write-Log "Transcription timed out" -Level "WARN"; return }
+            if (-not $newest) { Write-Log "Transcription timed out after 12 hours: $($file.Name)" -Level "WARN"; return }
             Write-Log "Exporting recording id=$($newest.id) '$($newest.title)' words=$($newest.word_count) diarized=$($newest.has_diarization)"
 
             # Export
@@ -447,8 +455,9 @@ while ($true) {
                 $tsDown = $false; $tsFails = 0; $recTried = $false
             } else {
                 $tsFails++
-                $recRunning = [bool](Get-Job -Name 'TsRecover_*' -State Running -ErrorAction SilentlyContinue)
-                $busy       = [bool](Get-Job -Name 'Transcribe_*' -State Running -ErrorAction SilentlyContinue)
+                # Get-Job cannot combine -Name and -State in PS 5.1 (it throws), so filter by State.
+                $recRunning = [bool](Get-Job -Name 'TsRecover_*' -ErrorAction SilentlyContinue | Where-Object { $_.State -eq 'Running' })
+                $busy       = [bool](Get-Job -Name 'Transcribe_*' -ErrorAction SilentlyContinue | Where-Object { $_.State -eq 'Running' })
                 if ($tsFails -ge 2 -and -not $tsDown -and -not $recRunning) {
                     if (-not $recTried -and -not $busy) {
                         $recTried = $true
